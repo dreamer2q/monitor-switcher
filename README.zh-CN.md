@@ -2,9 +2,13 @@
 
 [English README](./README.md)
 
-一个轻量的 **macOS 命令行工具 + 原生 Swift 菜单栏应用**，用于在 **Apple Silicon Mac** 和外部设备（PS5、Nintendo Switch、Xbox、Windows/Linux PC 等）之间一键切换共享显示器。
+一个**纯 Swift 单一二进制的 macOS 菜单栏应用 + CLI 工具**（`MonitorSwitcher.app`），用于在 **Apple Silicon Mac** 和外部设备（PS5、Nintendo Switch、Xbox、Windows/Linux PC 等）之间一键切换共享显示器。
 
-它不只是切换显示器的 HDMI/DP 输入源，而是按正确顺序协同完成三件事：
+- **无需任何 shell 脚本或独立 `bin/` 工具**：`MonitorSwitcher.app` 进程内直接完成配置解析、显示器识别、布局编排与环境自检，拖进 `/Applications` 即可独立运行。
+- **双模式单一二进制**：无参数启动（或直接打开 `MonitorSwitcher.app`）进入菜单栏应用；传入子命令（`toggle`、`external`、`mac`、`status`、`detect`、`doctor`、`init`）即可作为 CLI 在终端、Raycast、Stream Deck 或快捷指令中调用。
+- **菜单栏状态联动**：通过 CLI 触发切换后，会经由 `DistributedNotificationCenter` 通知正在运行的菜单栏应用立即刷新图标状态。
+
+它不只是切换显示器的 HDMI/DP 输入源，而是调用成熟的 macOS 底层工具按顺序协同完成三件事：
 
 1. **DDC/CI 输入源切换**（基于 [`m1ddc`](https://github.com/waydabber/m1ddc)）
 2. **双屏镜像与布局恢复**（基于 [`displayplacer`](https://github.com/jakehilborn/displayplacer)）
@@ -26,7 +30,7 @@
 | 维度 | 支持情况 | 说明与限制 |
 | --- | --- | --- |
 | **Mac 机型** | Apple Silicon（`arm64`：M1 / M2 / M3 / M4） | **不支持 Intel Mac**（`m1ddc` 依赖 Apple Silicon 的 `IOAVService`）。 |
-| **macOS 版本** | macOS 14.0（Sonoma）及以上 | 菜单栏应用基于原生 AppKit 构建（`LSMinimumSystemVersion = 14.0`）。 |
+| **macOS 版本** | macOS 14.0（Sonoma）及以上 | 基于 Swift 6 + 原生 AppKit 构建（`LSMinimumSystemVersion = 14.0`）。 |
 | **显示器协议** | 支持 **DDC/CI** 且响应 VCP `0x60`（输入源切换）的显示器 | 需在显示器 OSD 菜单中开启 DDC/CI。部分电视、OLED 屏或 DisplayLink 扩展坞会拦截 DDC 信号。 |
 | **M1 内置 HDMI** | M2 / M3 / M4 内置 HDMI，或 M1–M4 的 USB-C / DP | **M1 Mac mini 的内置 HDMI 口**存在 `m1ddc` 硬件限制，M1 建议使用 USB-C 转 DP/HDMI。 |
 | **屏幕数量** | 双屏（共享主屏 + 常驻副屏）**及**单屏 | 单屏用户将 `SECONDARY_DISPLAY_NAME` 留空即可自动跳过镜像步骤。 |
@@ -37,7 +41,7 @@
 
 ## 前置依赖
 
-通过 Homebrew 安装：
+通过 Homebrew 安装底层显示器/音频控制工具：
 
 ```zsh
 brew install m1ddc displayplacer
@@ -45,7 +49,7 @@ brew install m1ddc displayplacer
 brew install switchaudio-osx
 ```
 
-如需本地编译菜单栏应用，需要安装 Xcode Command Line Tools（`xcode-select --install`）。
+从源码编译需要 Xcode 或 Xcode Command Line Tools（`xcode-select --install`，Swift 6+）。
 
 ---
 
@@ -59,11 +63,11 @@ cd monitor-switcher
 make install
 ```
 
-默认安装位置：
-- CLI：`/opt/homebrew/bin/monitor-switcher`
-- 菜单栏 App：`/Applications/MonitorSwitcher.app`
+默认会通过 SwiftPM 编译发布版并安装：
+- 独立 App 包：`/Applications/MonitorSwitcher.app`
+- CLI 软链接：`/opt/homebrew/bin/monitor-switcher -> /Applications/MonitorSwitcher.app/Contents/MacOS/MonitorSwitcher`
 
-*(仅需 CLI 可执行 `make install-cli`；如需自定义路径可执行 `make install PREFIX=/usr/local`。)*
+*(如果只需要菜单栏 App、不需要终端命令，执行 `make install-app` 即可；如需自定义软链接前缀可执行 `make install PREFIX=/usr/local`。)*
 
 ### 2. 初始化配置并探测设备
 
@@ -77,6 +81,8 @@ monitor-switcher detect
 - 每台显示器当前的 DDC 输入源代码（VCP `0x60`）
 - 当前的 `displayplacer` 布局命令
 - 可用的音频输出设备名称（`SwitchAudioSource`）
+
+*(也可以直接打开 `/Applications/MonitorSwitcher.app`，点击菜单中的 **Open Config…** 自动创建并打开配置文件。)*
 
 ### 3. 编辑 `~/.config/monitor-switcher/config`
 
@@ -128,17 +134,21 @@ monitor-switcher --dry-run mac
 
 ## CLI 命令说明
 
+`MonitorSwitcher.app` 内的同一个可执行文件同时支持菜单栏与命令行模式：
+
 ```text
-monitor-switcher [options] [command]
+monitor-switcher                      启动 macOS 菜单栏应用
+monitor-switcher [options] <command>  执行 CLI 命令
 
 Commands:
-  toggle              在 External 与 Mac 之间切换（默认命令）
+  toggle              在 External 与 Mac 之间切换
   external            切到外部设备输入源（别名：ext、ps5、console）
   mac                 切回 Mac 并恢复布局与音频（别名：host）
   status              查看当前模式和 DDC 输入源代码
   detect              探测显示器、DDC 输入源、当前布局与音频设备
   doctor              自检环境、依赖工具、配置文件与显示器解析
   init                生成默认配置文件 ~/.config/monitor-switcher/config
+  menubar             显式启动菜单栏应用（别名：app、gui）
   version             输出版本号
   help                显示帮助
 
@@ -153,7 +163,7 @@ JSON 输出示例（适合 Raycast、SketchyBar、Stream Deck、Hammerspoon 集�
 
 ```zsh
 $ monitor-switcher status --json
-{"mode":"mac","input":"18","display":"PG27UQR","uuid":"..."}
+{"display":"PG27UQR","input":"18","mode":"mac","uuid":"..."}
 ```
 
 ---
@@ -183,15 +193,30 @@ $ monitor-switcher status --json
 
 ---
 
-## 开发与测试
+## 架构与开发测试
+
+```text
+Sources/
+  MonitorSwitcherCore/       # 纯 Swift 核心库：Config、Service、CommandRunner、CLI
+  MonitorSwitcher/           # 单一二进制入口（main.swift）+ AppKit 菜单栏 UI
+Tests/
+  MonitorSwitcherCoreTests/  # 基于 Mock CommandRunning 的 Swift XCTest 单测
+Resources/
+  Info.plist                 # App Bundle 元数据（LSUIElement = true）
+scripts/
+  build-app.sh               # SwiftPM Release 编译 + .app 打包与 ad-hoc 签名
+  verify-bundle.sh           # App 包结构、签名、CLI 端到端冒烟测试与隐私检查
+```
+
+常用开发命令：
 
 ```zsh
 make build   # 编译 MonitorSwitcher.app 到 ./build/
-make test    # 运行 Mock CLI 单测 + App 编译与产物校验
-make clean   # 清理 ./build/
+make test    # 运行 swift test + App 包构建与端到端校验
+make clean   # 清理 SwiftPM 缓存与 ./build/
 ```
 
-测试脚本全部基于隔离的 Mock 二进制文件运行，不会影响你当前正在使用的显示器和音频输出。
+所有测试均基于隔离的 Mock 运行器，不会影响你当前正在使用的显示器和音频输出。
 
 ---
 
@@ -200,7 +225,7 @@ make clean   # 清理 ./build/
 - **`m1ddc display list` 为空或读不到输入源**：请先在显示器 OSD 设置中打开 **DDC/CI**，避免使用不支持 DDC 透传的转接头或 DisplayLink 扩展坞（以及注意 M1 Mac mini 内置 HDMI 的已知限制）。
 - **切回 Mac 后偶发刷新率或双屏位置不对**：适当调大配置文件中的 `RECONNECT_DELAY`（如 `1.8` 或 `2.5`）或 `LAYOUT_RETRIES`，给 HDMI/DP 重连留足时间。
 - **切回 Mac 后音频没切回显示器**：在 Mac 模式下运行 `SwitchAudioSource -a -t output` 核对名称是否完全一致，或适当增大 `AUDIO_WAIT_ATTEMPTS`。
-- **菜单栏提示找不到 CLI**：运行 `make install-cli` 安装到 `/opt/homebrew/bin/monitor-switcher`，或在配置文件中显式指定 `CLI_PATH`。
+- **Homebrew 工具安装在非标准路径**：可在 `~/.config/monitor-switcher/config` 中显式配置 `M1DDC_BIN`、`DISPLAYPLACER_BIN` 或 `SWITCHAUDIO_BIN`。
 
 ---
 

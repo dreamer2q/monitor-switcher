@@ -2,9 +2,13 @@
 
 [中文文档](./README.zh-CN.md)
 
-A lightweight **macOS CLI + native Swift menu bar app** for switching a shared external monitor between **Apple Silicon macOS** and an external device (PS5, Nintendo Switch, Xbox, Windows/Linux PC, etc.).
+A **pure-Swift single-binary macOS menu bar app + CLI** (`MonitorSwitcher.app`) for switching a shared external monitor between **Apple Silicon macOS** and an external device (PS5, Nintendo Switch, Xbox, Windows/Linux PC, etc.).
 
-Instead of only changing the monitor's HDMI/DP input, `monitor-switcher` coordinates all three parts of a clean switch:
+- **No shell scripts or separate `bin/` tool required**: `MonitorSwitcher.app` runs all switching, display resolution, config parsing, and diagnostics natively in-process.
+- **Dual-mode single binary**: launch with no arguments (or double-click `MonitorSwitcher.app`) for the menu bar app; pass subcommands (`toggle`, `external`, `mac`, `status`, `detect`, `doctor`, `init`) to use it from Terminal, Raycast, Stream Deck, or Shortcuts.
+- **Live menu bar sync**: switches triggered via CLI notify the running menu bar app over `DistributedNotificationCenter` so the menu bar icon updates immediately.
+
+Instead of only changing the monitor's HDMI/DP input, `monitor-switcher` orchestrates all three steps of a clean switch using battle-tested macOS utilities:
 
 1. **DDC/CI Input Switch** via [`m1ddc`](https://github.com/waydabber/m1ddc)
 2. **Display Mirroring & Layout Restoration** via [`displayplacer`](https://github.com/jakehilborn/displayplacer)
@@ -26,7 +30,7 @@ Please check the support matrix before installing:
 | Dimension | Supported | Notes / Limitations |
 | --- | --- | --- |
 | **Mac Hardware** | Apple Silicon (`arm64`: M1 / M2 / M3 / M4) | **Intel Macs are not supported** (`m1ddc` uses Apple Silicon `IOAVService`). |
-| **macOS Version** | macOS 14.0 (Sonoma) or later | Menu bar app uses native AppKit (`LSMinimumSystemVersion = 14.0`). |
+| **macOS Version** | macOS 14.0 (Sonoma) or later | Built with Swift 6 + native AppKit (`LSMinimumSystemVersion = 14.0`). |
 | **Display Protocol** | External monitors with **DDC/CI** & VCP `0x60` (Input Source) | Must have DDC/CI enabled in the monitor OSD. Some TVs, OLED monitors, and DisplayLink hubs block DDC input switching. |
 | **Built-in HDMI on M1** | M2 / M3 / M4 HDMI, or USB-C/DP on M1–M4 | **M1 Mac mini's built-in HDMI port** has known `m1ddc` limitations; use USB-C/DP on M1. |
 | **Monitor Topology** | Dual-monitor (primary + secondary) **and** Single-monitor | Leave `SECONDARY_DISPLAY_NAME` empty for single-monitor setups (skips mirroring). |
@@ -37,7 +41,7 @@ Please check the support matrix before installing:
 
 ## Prerequisites
 
-Install dependencies via Homebrew:
+Install the underlying display/audio tools via Homebrew:
 
 ```zsh
 brew install m1ddc displayplacer
@@ -45,7 +49,7 @@ brew install m1ddc displayplacer
 brew install switchaudio-osx
 ```
 
-Xcode Command Line Tools (`swiftc`) are required only if you build the menu bar app (`xcode-select --install`).
+Building from source requires Xcode or Xcode Command Line Tools (`xcode-select --install`, Swift 6+).
 
 ---
 
@@ -59,11 +63,11 @@ cd monitor-switcher
 make install
 ```
 
-This installs:
-- CLI to `/opt/homebrew/bin/monitor-switcher`
-- Menu bar app to `/Applications/MonitorSwitcher.app`
+This builds the SwiftPM release binary and installs:
+- Standalone app bundle: `/Applications/MonitorSwitcher.app`
+- Convenience CLI symlink: `/opt/homebrew/bin/monitor-switcher -> /Applications/MonitorSwitcher.app/Contents/MacOS/MonitorSwitcher`
 
-*(Need only the CLI? Run `make install-cli`. Custom prefix? `make install PREFIX=/usr/local`.)*
+*(Want only the `.app` with no CLI symlink? Run `make install-app`. Custom symlink prefix? `make install PREFIX=/usr/local`.)*
 
 ### 2. Initialize & Detect Your Hardware
 
@@ -77,6 +81,8 @@ monitor-switcher detect
 - Each display's current DDC input code (VCP `0x60`)
 - Your current `displayplacer` layout command
 - Available audio output device names (`SwitchAudioSource`)
+
+*(You can also launch `/Applications/MonitorSwitcher.app` directly and click **Open Config…** in the menu bar to generate and open the config file.)*
 
 ### 3. Configure `~/.config/monitor-switcher/config`
 
@@ -128,17 +134,21 @@ Once everything looks right, launch `/Applications/MonitorSwitcher.app` or run `
 
 ## CLI Usage
 
+The exact same binary inside `MonitorSwitcher.app` serves both modes:
+
 ```text
-monitor-switcher [options] [command]
+monitor-switcher                      Launch the macOS menu bar app
+monitor-switcher [options] <command>  Run a CLI command
 
 Commands:
-  toggle              Toggle between External and Mac inputs (default)
+  toggle              Toggle between External and Mac inputs
   external            Switch shared monitor to external input (aliases: ext, ps5, console)
   mac                 Switch shared monitor back to Mac (alias: host)
   status              Show current active mode and DDC input code
   detect              List connected displays, DDC inputs, layout, and audio devices
   doctor              Verify environment, tools, config, and display resolution
   init                Create a starter config at ~/.config/monitor-switcher/config
+  menubar             Explicitly launch the macOS menu bar app (aliases: app, gui)
   version             Print version
   help                Show help
 
@@ -153,14 +163,14 @@ Example JSON status (useful for Raycast, SketchyBar, Stream Deck, or Hammerspoon
 
 ```zsh
 $ monitor-switcher status --json
-{"mode":"mac","input":"18","display":"PG27UQR","uuid":"..."}
+{"display":"PG27UQR","input":"18","mode":"mac","uuid":"..."}
 ```
 
 ---
 
 ## Menu Bar App (`MonitorSwitcher.app`)
 
-- **Left-click**: Open menu (switch directly to External / Mac, Toggle, Refresh Status, Open Config, Launch at Login, Quit).
+- **Left-click**: Open menu (switch directly to External / Mac, Toggle Input, Refresh Status, Open Config…, Launch at Login, Quit).
 - **Right-click** or **Option-click**: Instant toggle without opening the menu.
 - **Custom Labels & Icons**: Reads `EXTERNAL_LABEL`, `MAC_LABEL`, `EXTERNAL_ICON`, and `MAC_ICON` (any macOS SF Symbol name) from `~/.config/monitor-switcher/config`.
 - **Launch at Login**: Toggles a user LaunchAgent at `~/Library/LaunchAgents/com.monitorswitcher.app.plist`.
@@ -183,15 +193,30 @@ Most monitors following the VESA MCCS standard use these values:
 
 ---
 
-## Development & Testing
+## Architecture & Development
 
-```zsh
-make build   # Compile MonitorSwitcher.app into ./build/
-make test    # Run mocked CLI unit tests + app bundle & hygiene checks
-make clean   # Remove ./build/
+```text
+Sources/
+  MonitorSwitcherCore/   # Pure Swift library: Config, Service, CommandRunner, CLI
+  MonitorSwitcher/       # Dual-mode entrypoint (main.swift) + AppKit menu bar UI
+Tests/
+  MonitorSwitcherCoreTests/  # Swift XCTest suite with mocked CommandRunning
+Resources/
+  Info.plist             # App bundle metadata (LSUIElement = true)
+scripts/
+  build-app.sh           # SwiftPM release build + .app bundle & ad-hoc codesign
+  verify-bundle.sh       # Bundle structure, codesign, CLI smoke test & hygiene checks
 ```
 
-The test suite uses isolated mock binaries for `m1ddc`, `displayplacer`, and `SwitchAudioSource`, so `make test` never changes your live displays or audio.
+Commands:
+
+```zsh
+make build   # Build MonitorSwitcher.app into ./build/
+make test    # Run `swift test` + bundle & end-to-end smoke checks
+make clean   # Clean SwiftPM artifacts and ./build/
+```
+
+All tests use mocked tool runners and never modify your live displays or audio.
 
 ---
 
@@ -203,8 +228,8 @@ The test suite uses isolated mock binaries for `m1ddc`, `displayplacer`, and `Sw
   Increase `RECONNECT_DELAY` (e.g. `1.8` or `2.5`) or `LAYOUT_RETRIES` in your config so `displayplacer` waits longer for HDMI/DP link negotiation.
 - **Audio does not switch back to monitor speakers/headphones**:
   Run `SwitchAudioSource -a -t output` while on Mac mode and confirm `MAC_AUDIO` matches the exact line, or increase `AUDIO_WAIT_ATTEMPTS`.
-- **Menu bar app says CLI not found**:
-  Verify `/opt/homebrew/bin/monitor-switcher` exists (`make install-cli`), or set `CLI_PATH="/path/to/monitor-switcher"` in your config.
+- **Homebrew tools installed in a non-standard path**:
+  Set `M1DDC_BIN`, `DISPLAYPLACER_BIN`, or `SWITCHAUDIO_BIN` in `~/.config/monitor-switcher/config`.
 
 ---
 

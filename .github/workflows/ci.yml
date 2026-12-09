@@ -13,5 +13,5 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Run CLI and App Build Tests
+      - name: Run Swift Unit Tests and Bundle Verification
         run: make test
