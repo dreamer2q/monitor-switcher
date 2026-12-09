@@ -1,0 +1,8 @@
+.DS_Store
+build/
+dist/
+*.app/
+*.dSYM/
+*.log
+.env
+config.local

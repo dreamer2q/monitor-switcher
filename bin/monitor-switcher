@@ -1,0 +1,722 @@
+#!/bin/zsh
+set -euo pipefail
+
+VERSION="1.0.0"
+
+# =============================================================================
+# Defaults (overridden by config file)
+# =============================================================================
+CONFIG_PATH="${MONITOR_SWITCHER_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/monitor-switcher/config}"
+
+PRIMARY_DISPLAY_NAME=""
+PRIMARY_DISPLAY_UUID=""
+SECONDARY_DISPLAY_NAME=""
+SECONDARY_DISPLAY_UUID=""
+
+EXTERNAL_INPUT="17"
+MAC_INPUT="18"
+
+EXTERNAL_MIRROR="true"
+EXTERNAL_MIRROR_MODE=""
+MAC_PRIMARY_MODE=""
+MAC_SECONDARY_MODE=""
+
+EXTERNAL_AUDIO=""
+MAC_AUDIO=""
+
+RECONNECT_DELAY="1.2"
+DISPLAY_WAIT_ATTEMPTS="20"
+AUDIO_WAIT_ATTEMPTS="12"
+LAYOUT_RETRIES="3"
+
+EXTERNAL_LABEL="External (HDMI-1)"
+MAC_LABEL="Mac Mode"
+EXTERNAL_ICON="gamecontroller.fill"
+MAC_ICON="display.2"
+
+M1DDC_BIN=""
+DISPLAYPLACER_BIN=""
+SWITCHAUDIO_BIN=""
+
+DRY_RUN="false"
+JSON_OUTPUT="false"
+FORCE_INIT="false"
+
+# =============================================================================
+# Helpers
+# =============================================================================
+die() {
+  print -r -- "monitor-switcher: error: $*" >&2
+  exit 1
+}
+
+warn() {
+  print -r -- "monitor-switcher: warning: $*" >&2
+}
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  print -r -- "$s"
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  print -r -- "$s"
+}
+
+is_positive_int() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 > 0 ))
+}
+
+is_non_negative_number() {
+  [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]
+}
+
+# Safely parse KEY="value" config file without executing shell code
+load_config() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+
+  local raw_line line key val
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    # Strip trailing CR for CRLF files
+    raw_line="${raw_line%$'\r'}"
+    line="$(trim "$raw_line")"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || continue
+
+    key="$(trim "${line%%=*}")"
+    val="$(trim "${line#*=}")"
+
+    # Strip matching outer double/single quotes (allowing trailing # comments);
+    # otherwise strip inline comments from unquoted values.
+    if [[ "$val" =~ '^"([^"]*)"([[:space:]]*(#.*)?)?$' ]]; then
+      val="${match[1]}"
+    elif [[ "$val" =~ "^'([^']*)'([[:space:]]*(#.*)?)?\$" ]]; then
+      val="${match[1]}"
+    else
+      val="$(trim "${val%%#*}")"
+    fi
+
+    case "$key" in
+      PRIMARY_DISPLAY_NAME)    PRIMARY_DISPLAY_NAME="$val" ;;
+      PRIMARY_DISPLAY_UUID)    PRIMARY_DISPLAY_UUID="$val" ;;
+      SECONDARY_DISPLAY_NAME)  SECONDARY_DISPLAY_NAME="$val" ;;
+      SECONDARY_DISPLAY_UUID)  SECONDARY_DISPLAY_UUID="$val" ;;
+      EXTERNAL_INPUT)          EXTERNAL_INPUT="$val" ;;
+      MAC_INPUT)               MAC_INPUT="$val" ;;
+      EXTERNAL_MIRROR)         EXTERNAL_MIRROR="$val" ;;
+      EXTERNAL_MIRROR_MODE)    EXTERNAL_MIRROR_MODE="$val" ;;
+      MAC_PRIMARY_MODE)        MAC_PRIMARY_MODE="$val" ;;
+      MAC_SECONDARY_MODE)      MAC_SECONDARY_MODE="$val" ;;
+      EXTERNAL_AUDIO)          EXTERNAL_AUDIO="$val" ;;
+      MAC_AUDIO)               MAC_AUDIO="$val" ;;
+      RECONNECT_DELAY)         RECONNECT_DELAY="$val" ;;
+      DISPLAY_WAIT_ATTEMPTS)   DISPLAY_WAIT_ATTEMPTS="$val" ;;
+      AUDIO_WAIT_ATTEMPTS)     AUDIO_WAIT_ATTEMPTS="$val" ;;
+      LAYOUT_RETRIES)          LAYOUT_RETRIES="$val" ;;
+      EXTERNAL_LABEL)          EXTERNAL_LABEL="$val" ;;
+      MAC_LABEL)               MAC_LABEL="$val" ;;
+      EXTERNAL_ICON)           EXTERNAL_ICON="$val" ;;
+      MAC_ICON)                MAC_ICON="$val" ;;
+      M1DDC_BIN)               M1DDC_BIN="$val" ;;
+      DISPLAYPLACER_BIN)       DISPLAYPLACER_BIN="$val" ;;
+      SWITCHAUDIO_BIN)         SWITCHAUDIO_BIN="$val" ;;
+      *) ;; # Ignore unknown keys cleanly
+    esac
+  done < "$file"
+}
+
+validate_timing_config() {
+  is_non_negative_number "$RECONNECT_DELAY" || die "RECONNECT_DELAY must be a non-negative number (got '$RECONNECT_DELAY')"
+  is_positive_int "$DISPLAY_WAIT_ATTEMPTS" || die "DISPLAY_WAIT_ATTEMPTS must be a positive integer (got '$DISPLAY_WAIT_ATTEMPTS')"
+  is_positive_int "$AUDIO_WAIT_ATTEMPTS" || die "AUDIO_WAIT_ATTEMPTS must be a positive integer (got '$AUDIO_WAIT_ATTEMPTS')"
+  is_positive_int "$LAYOUT_RETRIES" || die "LAYOUT_RETRIES must be a positive integer (got '$LAYOUT_RETRIES')"
+}
+
+find_bin() {
+  local configured="$1"
+  local name="$2"
+  if [[ -n "$configured" ]]; then
+    [[ -x "$configured" ]] && { print -r -- "$configured"; return 0; }
+    return 1
+  fi
+  local candidate
+  if candidate="$(command -v "$name" 2>/dev/null)" && [[ -x "$candidate" ]]; then
+    print -r -- "$candidate"
+    return 0
+  fi
+  for candidate in "/opt/homebrew/bin/$name" "/usr/local/bin/$name"; do
+    if [[ -x "$candidate" ]]; then
+      print -r -- "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_tools() {
+  M1DDC="$(find_bin "$M1DDC_BIN" "m1ddc" || true)"
+  DISPLAYPLACER="$(find_bin "$DISPLAYPLACER_BIN" "displayplacer" || true)"
+  SWITCHAUDIO="$(find_bin "$SWITCHAUDIO_BIN" "SwitchAudioSource" || true)"
+}
+
+require_m1ddc() {
+  [[ -n "$M1DDC" ]] || die "m1ddc not found. Install with: brew install m1ddc (Apple Silicon Macs only)"
+}
+
+require_displayplacer() {
+  [[ -n "$DISPLAYPLACER" ]] || die "displayplacer not found. Install with: brew install displayplacer"
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    print -r -- "[dry-run] $*"
+    return 0
+  fi
+  "$@"
+}
+
+run_cmd_quiet() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    print -r -- "[dry-run] $*"
+    return 0
+  fi
+  "$@" >/dev/null
+}
+
+# Resolve a display UUID from `m1ddc display list`.
+# Format per line: [1] PG27UQR (11111111-2222-3333-4444-555555555555)
+# Priority: exact name match -> case-insensitive substring match -> fallback UUID.
+resolve_uuid() {
+  local target_name="$1"
+  local fallback="$2"
+
+  if [[ -z "$target_name" ]]; then
+    print -r -- "$fallback"
+    return 0
+  fi
+
+  local list_output=""
+  if [[ -n "$M1DDC" ]]; then
+    list_output="$("$M1DDC" display list 2>/dev/null || true)"
+  fi
+
+  local exact_match=""
+  local partial_match=""
+  local target_lower="${target_name:l}"
+  local line disp_name disp_uuid
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ '^\[[0-9]+\][[:space:]]+(.+)[[:space:]]+\(([A-Fa-f0-9-]+)\)$' ]]; then
+      disp_name="${match[1]}"
+      disp_uuid="${match[2]}"
+      if [[ "$disp_name" == "$target_name" ]]; then
+        exact_match="$disp_uuid"
+        break
+      fi
+      if [[ -z "$partial_match" && "${disp_name:l}" == *"$target_lower"* ]]; then
+        partial_match="$disp_uuid"
+      fi
+    fi
+  done <<< "$list_output"
+
+  if [[ -n "$exact_match" ]]; then
+    print -r -- "$exact_match"
+  elif [[ -n "$partial_match" ]]; then
+    print -r -- "$partial_match"
+  else
+    print -r -- "$fallback"
+  fi
+}
+
+resolve_displays() {
+  PRIMARY_ID="$(resolve_uuid "$PRIMARY_DISPLAY_NAME" "$PRIMARY_DISPLAY_UUID")"
+  SECONDARY_ID="$(resolve_uuid "$SECONDARY_DISPLAY_NAME" "$SECONDARY_DISPLAY_UUID")"
+  if [[ -z "$PRIMARY_ID" ]]; then
+    die "Could not resolve primary display. Set PRIMARY_DISPLAY_NAME or PRIMARY_DISPLAY_UUID in $CONFIG_PATH (run 'monitor-switcher detect' to list displays)."
+  fi
+}
+
+wait_for_display() {
+  local target_id="$1"
+  [[ "$DRY_RUN" == "true" ]] && return 0
+  [[ -n "$DISPLAYPLACER" ]] || return 0
+  local attempts=0
+  while (( attempts < DISPLAY_WAIT_ATTEMPTS )); do
+    if "$DISPLAYPLACER" list 2>/dev/null | grep -Fq "$target_id"; then
+      return 0
+    fi
+    sleep 0.3
+    attempts=$((attempts + 1))
+  done
+  return 1
+}
+
+set_audio() {
+  local device="$1"
+  [[ -n "$device" ]] || return 0
+  if [[ -z "$SWITCHAUDIO" ]]; then
+    warn "SwitchAudioSource not found; skipping audio switch to '$device' (install: brew install switchaudio-osx)"
+    return 0
+  fi
+  if [[ "$DRY_RUN" == "true" ]]; then
+    print -r -- "[dry-run] $SWITCHAUDIO -t output -s $device"
+    return 0
+  fi
+  local attempts=0
+  while (( attempts < AUDIO_WAIT_ATTEMPTS )); do
+    if "$SWITCHAUDIO" -a -t output 2>/dev/null | grep -Fxq "$device"; then
+      "$SWITCHAUDIO" -t output -s "$device" >/dev/null 2>&1 || true
+      return 0
+    fi
+    sleep 0.3
+    attempts=$((attempts + 1))
+  done
+  warn "Audio output '$device' did not appear in time; skipping."
+  return 0
+}
+
+get_current_input() {
+  local raw
+  raw="$("$M1DDC" display "$PRIMARY_ID" get input 2>/dev/null || true)"
+  raw="$(trim "$raw")"
+  if [[ -n "$raw" ]]; then
+    print -r -- "$raw"
+  else
+    print -r -- "unknown"
+  fi
+}
+
+# =============================================================================
+# Actions
+# =============================================================================
+to_external() {
+  require_m1ddc
+  validate_timing_config
+  resolve_displays
+
+  set_audio "$EXTERNAL_AUDIO"
+
+  if [[ -n "$SECONDARY_ID" && "$EXTERNAL_MIRROR" == "true" ]]; then
+    require_displayplacer
+    wait_for_display "$PRIMARY_ID" || true
+    local mirror_spec="id:${SECONDARY_ID}+${PRIMARY_ID}"
+    if [[ -n "$EXTERNAL_MIRROR_MODE" ]]; then
+      mirror_spec="${mirror_spec} ${EXTERNAL_MIRROR_MODE}"
+    fi
+    run_cmd "$DISPLAYPLACER" "$mirror_spec"
+  fi
+
+  run_cmd_quiet "$M1DDC" display "$PRIMARY_ID" set input "$EXTERNAL_INPUT"
+
+  local disp_label="${PRIMARY_DISPLAY_NAME:-$PRIMARY_ID}"
+  if [[ -n "$EXTERNAL_AUDIO" && -n "$SWITCHAUDIO" ]]; then
+    print -r -- "Switched ${disp_label} -> External (input=${EXTERNAL_INPUT}); audio -> ${EXTERNAL_AUDIO}."
+  else
+    print -r -- "Switched ${disp_label} -> External (input=${EXTERNAL_INPUT})."
+  fi
+}
+
+to_mac() {
+  require_m1ddc
+  validate_timing_config
+  resolve_displays
+
+  run_cmd_quiet "$M1DDC" display "$PRIMARY_ID" set input "$MAC_INPUT"
+
+  local need_layout="false"
+  if [[ -n "$MAC_PRIMARY_MODE" ]]; then
+    need_layout="true"
+  fi
+
+  if [[ "$need_layout" == "true" ]]; then
+    require_displayplacer
+    if [[ "$DRY_RUN" != "true" && "$RECONNECT_DELAY" != "0" ]]; then
+      sleep "$RECONNECT_DELAY"
+    fi
+    wait_for_display "$PRIMARY_ID" || true
+
+    local -a dp_args
+    dp_args=("id:${PRIMARY_ID} ${MAC_PRIMARY_MODE}")
+    if [[ -n "$SECONDARY_ID" && -n "$MAC_SECONDARY_MODE" ]]; then
+      dp_args+=("id:${SECONDARY_ID} ${MAC_SECONDARY_MODE}")
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+      run_cmd "$DISPLAYPLACER" "${dp_args[@]}"
+    else
+      local ok=0
+      local attempt=0
+      while (( attempt < LAYOUT_RETRIES )); do
+        if "$DISPLAYPLACER" "${dp_args[@]}" >/dev/null 2>&1; then
+          ok=1
+          break
+        fi
+        sleep 0.6
+        attempt=$((attempt + 1))
+      done
+      if (( ok == 0 )); then
+        # Run one last time with stderr visible so failures are diagnosable
+        "$DISPLAYPLACER" "${dp_args[@]}"
+      fi
+    fi
+  fi
+
+  set_audio "$MAC_AUDIO"
+
+  local disp_label="${PRIMARY_DISPLAY_NAME:-$PRIMARY_ID}"
+  if [[ -n "$MAC_AUDIO" && -n "$SWITCHAUDIO" ]]; then
+    print -r -- "Switched ${disp_label} -> Mac (input=${MAC_INPUT}); audio -> ${MAC_AUDIO}."
+  else
+    print -r -- "Switched ${disp_label} -> Mac (input=${MAC_INPUT})."
+  fi
+}
+
+cmd_status() {
+  require_m1ddc
+  resolve_displays
+
+  local cur mode
+  cur="$(get_current_input)"
+  if [[ "$cur" == "$EXTERNAL_INPUT" ]]; then
+    mode="external"
+  elif [[ "$cur" == "$MAC_INPUT" ]]; then
+    mode="mac"
+  else
+    mode="unknown"
+  fi
+
+  if [[ "$JSON_OUTPUT" == "true" ]]; then
+    local j_mode j_input j_name j_uuid
+    j_mode="$(json_escape "$mode")"
+    j_input="$(json_escape "$cur")"
+    j_name="$(json_escape "${PRIMARY_DISPLAY_NAME:-$PRIMARY_ID}")"
+    j_uuid="$(json_escape "$PRIMARY_ID")"
+    print -r -- "{\"mode\":\"${j_mode}\",\"input\":\"${j_input}\",\"display\":\"${j_name}\",\"uuid\":\"${j_uuid}\"}"
+  else
+    case "$mode" in
+      external) print -r -- "External (input=$cur)" ;;
+      mac)      print -r -- "Mac (input=$cur)" ;;
+      *)        print -r -- "Unknown (input=$cur)" ;;
+    esac
+  fi
+}
+
+cmd_toggle() {
+  require_m1ddc
+  resolve_displays
+
+  local cur
+  cur="$(get_current_input)"
+  if [[ "$cur" == "$EXTERNAL_INPUT" ]]; then
+    to_mac
+  else
+    to_external
+  fi
+}
+
+cmd_detect() {
+  print -r -- "=== Connected Displays (m1ddc) ==="
+  if [[ -n "$M1DDC" ]]; then
+    local list_out
+    list_out="$("$M1DDC" display list 2>/dev/null || true)"
+    if [[ -n "$list_out" ]]; then
+      print -r -- "$list_out"
+      print -r -- ""
+      print -r -- "=== Current DDC Input Codes (VCP 0x60) ==="
+      local line disp_name disp_uuid cur_in
+      while IFS= read -r line; do
+        if [[ "$line" =~ '^\[[0-9]+\][[:space:]]+(.+)[[:space:]]+\(([A-Fa-f0-9-]+)\)$' ]]; then
+          disp_name="${match[1]}"
+          disp_uuid="${match[2]}"
+          if cur_in="$(trim "$("$M1DDC" display "$disp_uuid" get input 2>/dev/null)")" && [[ "$cur_in" =~ '^[0-9]+$' ]]; then
+            print -r -- "  ${disp_name} (${disp_uuid}): input=${cur_in}"
+          else
+            print -r -- "  ${disp_name} (${disp_uuid}): unsupported (${cur_in:-no DDC reply})"
+          fi
+        fi
+      done <<< "$list_out"
+    else
+      print -r -- "  (no DDC displays detected)"
+    fi
+  else
+    print -r -- "  m1ddc not installed (brew install m1ddc)"
+  fi
+
+  print -r -- ""
+  print -r -- "=== Current Display Layout (displayplacer) ==="
+  if [[ -n "$DISPLAYPLACER" ]]; then
+    local dp_cmd
+    dp_cmd="$("$DISPLAYPLACER" list 2>/dev/null | grep -E '^displayplacer ' || true)"
+    if [[ -n "$dp_cmd" ]]; then
+      print -r -- "  $dp_cmd"
+    else
+      print -r -- "  (could not extract current displayplacer command)"
+    fi
+  else
+    print -r -- "  displayplacer not installed (brew install displayplacer)"
+  fi
+
+  print -r -- ""
+  print -r -- "=== Audio Output Devices (SwitchAudioSource) ==="
+  if [[ -n "$SWITCHAUDIO" ]]; then
+    "$SWITCHAUDIO" -a -t output 2>/dev/null | sed 's/^/  /' || true
+  else
+    print -r -- "  SwitchAudioSource not installed (optional: brew install switchaudio-osx)"
+  fi
+}
+
+cmd_doctor() {
+  local failures=0
+  local arch os_ver
+
+  arch="$(uname -m)"
+  os_ver="$(sw_vers -productVersion 2>/dev/null || echo "unknown")"
+
+  print -r -- "=== monitor-switcher doctor (v${VERSION}) ==="
+  if [[ "$arch" == "arm64" ]]; then
+    print -r -- "[OK]   Architecture: Apple Silicon ($arch)"
+  else
+    print -r -- "[FAIL] Architecture: $arch (m1ddc requires Apple Silicon arm64)"
+    failures=$((failures + 1))
+  fi
+  print -r -- "[INFO] macOS version: $os_ver"
+
+  if [[ -n "$M1DDC" ]]; then
+    print -r -- "[OK]   m1ddc: $M1DDC"
+  else
+    print -r -- "[FAIL] m1ddc: not found (brew install m1ddc)"
+    failures=$((failures + 1))
+  fi
+
+  if [[ -n "$DISPLAYPLACER" ]]; then
+    print -r -- "[OK]   displayplacer: $DISPLAYPLACER"
+  else
+    print -r -- "[WARN] displayplacer: not found (required for dual-monitor mirroring/layout restore: brew install displayplacer)"
+  fi
+
+  if [[ -n "$SWITCHAUDIO" ]]; then
+    print -r -- "[OK]   SwitchAudioSource: $SWITCHAUDIO"
+  else
+    print -r -- "[INFO] SwitchAudioSource: not found (optional, for audio switching: brew install switchaudio-osx)"
+  fi
+
+  if [[ -f "$CONFIG_PATH" ]]; then
+    print -r -- "[OK]   Config file: $CONFIG_PATH"
+  else
+    print -r -- "[FAIL] Config file: missing ($CONFIG_PATH) — run 'monitor-switcher init'"
+    failures=$((failures + 1))
+  fi
+
+  if [[ -n "$M1DDC" && -f "$CONFIG_PATH" ]]; then
+    PRIMARY_ID="$(resolve_uuid "$PRIMARY_DISPLAY_NAME" "$PRIMARY_DISPLAY_UUID")"
+    SECONDARY_ID="$(resolve_uuid "$SECONDARY_DISPLAY_NAME" "$SECONDARY_DISPLAY_UUID")"
+    if [[ -n "$PRIMARY_ID" ]]; then
+      local cur
+      cur="$(get_current_input)"
+      print -r -- "[OK]   Primary display: ${PRIMARY_DISPLAY_NAME:-<uuid>} -> ${PRIMARY_ID} (current DDC input=${cur})"
+    else
+      print -r -- "[FAIL] Primary display: could not resolve '${PRIMARY_DISPLAY_NAME}'"
+      failures=$((failures + 1))
+    fi
+    if [[ -n "$SECONDARY_DISPLAY_NAME" || -n "$SECONDARY_DISPLAY_UUID" ]]; then
+      if [[ -n "$SECONDARY_ID" ]]; then
+        print -r -- "[OK]   Secondary display: ${SECONDARY_DISPLAY_NAME:-<uuid>} -> ${SECONDARY_ID}"
+      else
+        print -r -- "[WARN] Secondary display: could not resolve '${SECONDARY_DISPLAY_NAME}'"
+      fi
+    else
+      print -r -- "[INFO] Secondary display: not configured (single-monitor mode)"
+    fi
+  fi
+
+  if (( failures > 0 )); then
+    print -r -- ""
+    print -r -- "Doctor found ${failures} issue(s)."
+    return 1
+  fi
+  print -r -- ""
+  print -r -- "All required checks passed."
+}
+
+cmd_init() {
+  local target="$CONFIG_PATH"
+  if [[ -f "$target" && "$FORCE_INIT" != "true" ]]; then
+    die "Config file already exists at $target (pass --force to overwrite)"
+  fi
+
+  mkdir -p "$(dirname "$target")"
+
+  # Prefer sibling config.example if running from repo checkout
+  local script_dir template_path
+  script_dir="${0:A:h}"
+  template_path="${script_dir:h}/config.example"
+  if [[ -f "$template_path" ]]; then
+    cp "$template_path" "$target"
+  else
+    cat > "$target" <<'EOF'
+# monitor-switcher configuration
+# Run `monitor-switcher detect` to inspect your displays, DDC inputs, and audio.
+
+PRIMARY_DISPLAY_NAME=""
+PRIMARY_DISPLAY_UUID=""
+
+SECONDARY_DISPLAY_NAME=""
+SECONDARY_DISPLAY_UUID=""
+
+EXTERNAL_INPUT="17"
+MAC_INPUT="18"
+
+EXTERNAL_MIRROR="true"
+EXTERNAL_MIRROR_MODE="res:1920x1080 hz:60 color_depth:8 scaling:on origin:(0,0) degree:0"
+
+MAC_PRIMARY_MODE="res:1920x1080 hz:144 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"
+MAC_SECONDARY_MODE="res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(1920,0) degree:0"
+
+EXTERNAL_AUDIO=""
+MAC_AUDIO=""
+
+RECONNECT_DELAY="1.2"
+DISPLAY_WAIT_ATTEMPTS="20"
+AUDIO_WAIT_ATTEMPTS="12"
+LAYOUT_RETRIES="3"
+
+EXTERNAL_LABEL="External (HDMI-1)"
+MAC_LABEL="Mac Mode"
+EXTERNAL_ICON="gamecontroller.fill"
+MAC_ICON="display.2"
+
+M1DDC_BIN=""
+DISPLAYPLACER_BIN=""
+SWITCHAUDIO_BIN=""
+EOF
+  fi
+
+  print -r -- "Created config at $target"
+  print -r -- "Next: run 'monitor-switcher detect' and edit $target."
+}
+
+usage() {
+  cat <<EOF
+monitor-switcher v${VERSION} — Apple Silicon DDC/CI display, layout & audio switcher
+
+Usage:
+  monitor-switcher [options] [command]
+
+Commands:
+  toggle              Toggle between External and Mac inputs (default)
+  external            Switch shared monitor to external input (aliases: ext, ps5)
+  mac                 Switch shared monitor back to Mac (alias: host)
+  status              Show current active mode and DDC input code
+  detect              List connected displays, DDC inputs, layout, and audio devices
+  doctor              Verify environment, tools, config, and display resolution
+  init                Create a starter config at \$CONFIG_PATH
+  version             Print version
+  help                Show this help message
+
+Options:
+  -c, --config PATH   Use a custom config file (default: ~/.config/monitor-switcher/config)
+  -n, --dry-run       Print planned actions without changing displays or audio
+      --json          Output machine-readable JSON (with 'status')
+      --force         Overwrite existing config file (with 'init')
+  -h, --help          Show this help message
+  -v, --version       Print version
+EOF
+}
+
+# =============================================================================
+# Main
+# =============================================================================
+cmd=""
+while (( $# > 0 )); do
+  case "$1" in
+    -c|--config)
+      (( $# >= 2 )) || die "--config requires a path argument"
+      CONFIG_PATH="$2"
+      shift 2
+      ;;
+    -n|--dry-run)
+      DRY_RUN="true"
+      shift
+      ;;
+    --json)
+      JSON_OUTPUT="true"
+      shift
+      ;;
+    --force)
+      FORCE_INIT="true"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -v|--version)
+      print -r -- "monitor-switcher ${VERSION}"
+      exit 0
+      ;;
+    -*)
+      die "Unknown option: $1 (run 'monitor-switcher --help')"
+      ;;
+    *)
+      if [[ -z "$cmd" ]]; then
+        cmd="$1"
+        shift
+      else
+        die "Unexpected argument: $1 (run 'monitor-switcher --help')"
+      fi
+      ;;
+  esac
+done
+
+cmd="${cmd:-toggle}"
+
+case "$cmd" in
+  help)
+    usage
+    exit 0
+    ;;
+  version)
+    print -r -- "monitor-switcher ${VERSION}"
+    exit 0
+    ;;
+  init)
+    cmd_init
+    exit 0
+    ;;
+esac
+
+load_config "$CONFIG_PATH"
+resolve_tools
+
+case "$cmd" in
+  external|ext|ps5|console)
+    to_external
+    ;;
+  mac|host)
+    to_mac
+    ;;
+  status)
+    cmd_status
+    ;;
+  toggle)
+    cmd_toggle
+    ;;
+  detect)
+    cmd_detect
+    ;;
+  doctor)
+    cmd_doctor
+    ;;
+  *)
+    die "Unknown command: $cmd (run 'monitor-switcher --help')"
+    ;;
+esac

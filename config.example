@@ -1,0 +1,67 @@
+# =============================================================================
+# monitor-switcher configuration
+# =============================================================================
+# Copy this file to ~/.config/monitor-switcher/config (or run `monitor-switcher init`).
+# Run `monitor-switcher detect` to discover your display names, DDC inputs,
+# displayplacer modes, and audio output device names.
+#
+# Syntax: KEY="value" (plain key-value pairs; shell execution is NOT performed).
+
+# --- Shared (Primary) Monitor ---
+# Display name reported by `m1ddc display list` (exact match preferred, then substring).
+PRIMARY_DISPLAY_NAME="PG27UQR"
+# Optional fallback UUID if name matching fails (leave empty if not needed).
+PRIMARY_DISPLAY_UUID=""
+
+# --- Secondary Monitor (Optional) ---
+# Leave empty for single-monitor setups.
+# In dual-monitor setups, the shared monitor is mirrored onto the secondary monitor
+# when switching to the external input so macOS windows stay accessible.
+SECONDARY_DISPLAY_NAME="U27U2G6R4B"
+SECONDARY_DISPLAY_UUID=""
+
+# --- DDC/CI Input Source Codes (VCP 0x60) ---
+# Common MCCS standard values (check your monitor with `monitor-switcher detect`):
+#   15 = DisplayPort-1    16 = DisplayPort-2
+#   17 = HDMI-1           18 = HDMI-2
+#   27 = USB-C (varies by manufacturer)
+EXTERNAL_INPUT="17"
+MAC_INPUT="18"
+
+# --- Display Layouts (displayplacer arguments without `id:...`) ---
+# Dual-monitor external mode: mirror shared display onto secondary display.
+# Set EXTERNAL_MIRROR="false" to skip mirroring when switching to external input.
+EXTERNAL_MIRROR="true"
+EXTERNAL_MIRROR_MODE="res:1920x1080 hz:60 color_depth:8 scaling:on origin:(0,0) degree:0"
+
+# Mac mode layout restored when switching back to macOS.
+# Leave both empty to skip displayplacer layout restoration.
+MAC_PRIMARY_MODE="res:1920x1080 hz:144 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"
+MAC_SECONDARY_MODE="res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(1920,0) degree:0"
+
+# --- Audio Output Switching (Optional, requires SwitchAudioSource) ---
+# Exact audio output names from `SwitchAudioSource -a -t output`.
+# Leave empty to skip audio switching.
+EXTERNAL_AUDIO="Mac mini Speakers"
+MAC_AUDIO="PG27UQR"
+
+# --- Timing & Retries ---
+# Seconds to wait after switching DDC back to Mac before calling displayplacer.
+RECONNECT_DELAY="1.2"
+# Max poll attempts (0.3s interval) for display and audio endpoints to appear.
+DISPLAY_WAIT_ATTEMPTS="20"
+AUDIO_WAIT_ATTEMPTS="12"
+# Retry count for displayplacer when restoring the Mac layout.
+LAYOUT_RETRIES="3"
+
+# --- Menu Bar UI (used by MonitorSwitcher.app) ---
+EXTERNAL_LABEL="PS5 Mode (HDMI-1)"
+MAC_LABEL="Mac Dual-4K (144Hz)"
+# SF Symbol names for the menu bar icon in each mode
+EXTERNAL_ICON="gamecontroller.fill"
+MAC_ICON="display.2"
+
+# --- Optional Tool Paths (auto-detected if empty) ---
+M1DDC_BIN=""
+DISPLAYPLACER_BIN=""
+SWITCHAUDIO_BIN=""
