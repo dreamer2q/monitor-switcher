@@ -5,6 +5,14 @@ import MonitorSwitcherCore
 @MainActor
 enum MenuBarApp {
     static func run(configPath: String?) {
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let existingInstances = NSRunningApplication.runningApplications(
+            withBundleIdentifier: AppInfo.bundleIdentifier
+        ).filter { $0.processIdentifier != currentPID }
+        if configPath == nil && !existingInstances.isEmpty {
+            return
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = MenuBarAppDelegate(configPathOverride: configPath)
@@ -326,7 +334,12 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 return
             }
         }
-        NSWorkspace.shared.open(url)
+        if NSWorkspace.shared.urlForApplication(toOpen: url) != nil {
+            NSWorkspace.shared.open(url)
+        } else {
+            let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+            NSWorkspace.shared.open([url], withApplicationAt: textEdit, configuration: NSWorkspace.OpenConfiguration())
+        }
     }
 
     @objc private func toggleLaunchAtLogin() {
